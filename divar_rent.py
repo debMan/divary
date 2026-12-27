@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-divar_rent.py — کرال آگهی‌های دیوار، یکی‌کردن آگهی‌های تکراری و گزارش.
-اجاره‌ی خانه: ارزان‌ترین نسخه‌ی هر خانه. خودرو و کیس (goods.py): ارزش‌گذاری هر آگهی نسبت به بازار.
+divar_rent.py — Crawl, deduplicate and report Divar listings.
+Find the cheapest listing per rental and compare cars and PCs against market prices.
 
-اجرا:
+Usage:
     pip install requests pillow
-    python divar_rent.py                  # یک بار اجرا
-    python divar_rent.py --loop 30        # هر ۳۰ دقیقه یک بار
+    python divar_rent.py                  # Run once
+    python divar_rent.py --loop 30        # Run every 30 minutes
 
-نکته: از endpointهای عمومی وب‌اپ divar.ir استفاده می‌کند (همان‌هایی که سایت
-خودش صدا می‌زند). این endpointها غیررسمی‌اند و ممکن است تغییر کنند.
-فقط برای استفاده‌ی شخصی و با سرعت کم اجرا کنید.
+Uses the public endpoints of the Divar web app. These unofficial endpoints
+may change at any time.
+For personal use only. Keep request rates low.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ import requests
 
 try:
     from PIL import Image
-except ImportError:  # بدون Pillow، مقایسه‌ی عکس غیرفعال می‌شود
+except ImportError:  # Image comparison requires Pillow.
     Image = None
 
 API = "https://api.divar.ir"
@@ -43,7 +43,7 @@ PAGINATION_TYPE = "type.googleapis.com/post_list.PaginationData"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-# شناسه‌ی شهرها در دیوار (از پروژه‌ی MIT به نام divar-mcp)
+# Divar city IDs from the MIT-licensed divar-mcp project.
 CITY_SLUGS = {
     "tehran": "1", "karaj": "2", "mashhad": "3", "isfahan": "4", "tabriz": "5",
     "shiraz": "6", "ahvaz": "7", "qom": "8", "kermanshah": "9", "urmia": "10",
@@ -52,8 +52,9 @@ CITY_SLUGS = {
 }
 
 KINDS = ("rent", "car", "pc")
-KIND_NAMES = {"rent": "اجاره", "car": "خودرو", "pc": "کیس"}
-# تنظیمات پیش‌فرض هر نوع جست‌وجو؛ روی تنظیمات کلی می‌نشینند و خود جست‌وجو می‌تواند عوضشان کند.
+KIND_NAMES = {"rent": "Rentals", "car": "Cars", "pc": "PCs"}
+HTML_KIND_NAMES = {"rent": "اجاره", "car": "خودرو", "pc": "کیس"}
+# Search settings override these defaults, which override global settings.
 KIND_DEFAULTS = {
     "rent": {},
     "car": {"exclude_terms": ["حواله", "اقساط", "اقساطی", "قسطی", "پیش پرداخت", "مزایده"],
@@ -71,6 +72,7 @@ DEFAULT_CONFIG = {
     "request_interval_seconds": 2.0,
     "conversion_rate_monthly": 0.03,
     "detail_refresh_hours": 12,
+    "new_listing_hours": 8,
     "max_images_per_post": 5,
     "filters": {
         "max_deposit": None, "max_rent": None, "max_monthly_cost": None,
@@ -81,12 +83,12 @@ DEFAULT_CONFIG = {
     "min_plausible_monthly_cost": 1_000_000,
     "report_path": "report.html",
     "db_path": "divar_rent.db",
-    "telegram": {"bot_token": "", "chat_id": "", "max_photos": 4},
+    "telegram": {"bot_token": "", "chat_id": [], "max_photos": 4},
     "timezone": "Asia/Tehran",
     "schedule": {"interval_minutes": 60, "quiet_hours": ["00:00", "10:00"]},
 }
 
-# ------------------------------------------------------------------ متن و عدد
+# ------------------------------------------------------------------ Text and numbers
 
 _FA = "۰۱۲۳۴۵۶۷۸۹"
 _AR = "٠١٢٣٤٥٦٧٨٩"
@@ -115,7 +117,7 @@ def norm_key(s: str) -> str:
 
 
 def parse_amount(text) -> int | None:
-    """'۵۰۰٬۰۰۰٬۰۰۰ تومان' / '۱٫۵ میلیارد' / 'مجانی' → عدد به تومان (None یعنی توافقی/نامعلوم)."""
+    """Parse a price in tomans. Free is zero, unknown or negotiable is None."""
     if text is None:
         return None
     if isinstance(text, (int, float)):
@@ -204,7 +206,7 @@ class Divar:
                 else:
                     return r
             time.sleep(5 * (attempt + 1))
-        raise RuntimeError(f"دسترسی به دیوار ممکن نشد: {err}")
+        raise RuntimeError(f"Could not reach Divar: {err}")
 
     def search(self, body: dict) -> dict:
         r = self._call("POST", API + "/v8/postlist/w/search", json=body)
@@ -213,7 +215,7 @@ class Divar:
         return r.json()
 
     def count(self, body: dict) -> int | None:
-        """تعداد تقریبی آگهی‌های جست‌وجو (همان عددی که سایت روی دکمه‌ی «نمایش … آگهی» نشان می‌دهد)."""
+        """Estimate the listing count shown on the search button."""
         try:
             r = self._call("POST", API + "/v8/postlist/w/approximate-post-count", json=body)
             return int(r.json()["count"]) if r.ok else None
@@ -234,12 +236,12 @@ class Divar:
             return None
 
 
-# ------------------------------------------------------------------ URL → درخواست جست‌وجو
+# ------------------------------------------------------------------ URL to search request
 
 SKIP_PARAMS = {"map_bbox", "map_place_hash", "map_interacted", "page"}
 CORE_KEYS = {"category", "districts", "bbox", "brand_model"}
 
-# نام دسته در آدرس سایت با نامش در API فرق دارد؛ بقیه‌ی دسته‌ها همان‌طور فرستاده می‌شوند.
+# Only these category names differ between the website and API.
 CATEGORY_SLUGS = {
     "rent-residential": "residential-rent",
     "rent-apartment": "apartment-rent",
@@ -249,12 +251,12 @@ CATEGORY_SLUGS = {
 
 
 def url_to_body(url: str) -> tuple[dict, list[str]]:
-    """آدرس صفحه‌ی جست‌وجوی دیوار را (با فیلترهایش) به بدنه‌ی درخواست API تبدیل می‌کند."""
+    """Convert a Divar search URL and its filters into an API request body."""
     warnings = []
     parts = urlsplit(url)
     path = [unquote(p) for p in parts.path.split("/") if p]
     if not path or path[0] != "s" or len(path) < 3:
-        raise ValueError(f"آدرس جست‌وجوی دیوار نیست: {url}")
+        raise ValueError(f"Invalid Divar search URL: {url}")
     city_slug, category = path[1], path[2]
     qs = {k: v[0] for k, v in parse_qs(parts.query).items()}
 
@@ -264,18 +266,18 @@ def url_to_body(url: str) -> tuple[dict, list[str]]:
     elif city_slug in CITY_SLUGS:
         city_ids = [CITY_SLUGS[city_slug]]
     else:
-        raise ValueError(f"شهر «{city_slug}» شناخته نشد؛ در دیوار شهر را انتخاب کن تا "
-                         "پارامتر cities در آدرس بیاید، یا آن را به CITY_SLUGS اضافه کن.")
+        raise ValueError(f"Unknown city '{city_slug}'. Select the city on Divar to include "
+                                          "the cities parameter in the URL or add it to CITY_SLUGS.")
     if len(path) > 3:
-        warnings.append(f"محله‌ی «{path[3]}» داخل مسیر آدرس است و اعمال نمی‌شود؛ "
-                        "محله‌ها را از فیلتر «محله» انتخاب کن تا به صورت districts= در آدرس بیایند.")
+        warnings.append(f"Ignoring district '{path[3]}' in the URL path. "
+                                        "Use the district filter to include districts= in the URL.")
 
     data = {"category": {"str": {"value": CATEGORY_SLUGS.get(category, category)}}}
     query = qs.pop("q", None)
     for key, val in qs.items():
         if key in SKIP_PARAMS or key.startswith("map_"):
             continue
-        if key == "bbox":  # محدوده‌ی کشیده‌شده روی نقشه: طول و عرض جغرافیایی دو گوشه
+        if key == "bbox":  # Coordinates of opposite map corners
             data[key] = {"repeated_float": {"value": [{"value": float(v)} for v in val.split(",")]}}
         elif key == "districts" or re.fullmatch(r"[\d,]+", val) and "," in val:
             data[key] = {"repeated_string": {"value": [v for v in val.split(",") if v]}}
@@ -306,11 +308,11 @@ def iter_search(dv: Divar, body: dict, max_pages: int):
         try:
             resp = dv.search(b)
         except ValueError as e:
-            # اگر API فیلتری را نپذیرفت، فقط با دسته و محله دوباره تلاش کن؛
-            # بقیه‌ی فیلترها سمت ما (بخش filters در config) اعمال می‌شوند.
+            # Retry rejected filters with just category and district.
+            # Local filters from the configuration still apply.
             data = body["search_data"]["form_data"]["data"]
             if set(data) - CORE_KEYS:
-                print(f"  ! API فیلترها را نپذیرفت ({e}). جست‌وجو فقط با دسته و محله ادامه پیدا می‌کند.")
+                print(f"  ! API rejected filters ({e}). Continuing with category and district only.")
                 body["search_data"]["form_data"]["data"] = {k: v for k, v in data.items() if k in CORE_KEYS}
                 yield from iter_search(dv, body, max_pages - page + 1)
                 return
@@ -324,7 +326,7 @@ def iter_search(dv: Divar, body: dict, max_pages: int):
         cursor = {k: v for k, v in pag["data"].items() if k not in ("@type", "search_uid", "viewed_tokens")}
 
 
-# ------------------------------------------------------------------ تجزیه‌ی آگهی
+# ------------------------------------------------------------------ Listing parsing
 
 def row_info(row: dict) -> dict:
     payload = (row.get("action") or {}).get("payload") or {}
@@ -365,7 +367,7 @@ def parse_detail(p: dict) -> dict:
                 for it in d.get("items") or []:
                     if it.get("title"):
                         out["attrs"][norm_key(it["title"])] = it.get("value")
-            elif wt == "SCORE_ROW" and d.get("title"):  # وضعیت موتور/شاسی/بدنه در آگهی خودرو
+            elif wt == "SCORE_ROW" and d.get("title"):  # Engine, chassis and body condition
                 out["conditions"][d["title"]] = d.get("descriptive_score") or ""
             elif wt == "GROUP_FEATURE_ROW":
                 out["features"] += [it.get("title") for it in d.get("items") or [] if it.get("title")]
@@ -376,20 +378,20 @@ def parse_detail(p: dict) -> dict:
                     img = it.get("image") or {}
                     if img.get("url"):
                         out["images"].append(img.get("thumbnail_url") or img["url"])
-                        out["photos"].append(img["url"])  # اندازه‌ی اصلی، برای تلگرام
+                        out["photos"].append(img["url"])  # Full resolution for Telegram
             if sec.get("section_name") == "TAGS":
                 for chip in ((d.get("chip_list") or {}).get("chips") or []):
                     form = (((chip.get("action") or {}).get("payload") or {}).get("search_data") or {}).get("form_data") or {}
                     ids = (((form.get("data") or {}).get("districts") or {}).get("repeated_string") or {}).get("value")
                     if ids and not out["district_id"]:
                         out["district_id"] = ids[0]
-    if not out["description"]:  # گاهی توضیحات فقط داخل یک بخش بازشونده است
+    if not out["description"]:  # Some descriptions are only in expandable sections.
         for d in _walk(p):
             if d.get("widget_type") == "DESCRIPTION_ROW" and (d.get("data") or {}).get("text"):
                 out["description"] = d["data"]["text"]
                 break
     out["convertible"] = "قابل تبدیل" in json.dumps(p, ensure_ascii=False)
-    # آخرین راه: هر ویجتی که هم credit و هم rent دارد
+    # Last resort: find a widget with both credit and rent.
     out["slider"] = None
     for d in _walk(p):
         if "credit" in d and "rent" in d:
@@ -424,7 +426,7 @@ def build_listing(info: dict, det: dict) -> dict:
     if (deposit is None or rent is None) and det.get("slider"):
         deposit = deposit if deposit is not None else det["slider"][0]
         rent = rent if rent is not None else det["slider"][1]
-    for t in info.get("row_texts", []):  # متن ردیف لیست، اگر جزئیات چیزی نداد
+    for t in info.get("row_texts", []):  # Fall back to search row text.
         if deposit is None and ("ودیعه" in t or "رهن" in t):
             deposit = parse_amount(t)
         if rent is None and "اجاره" in t:
@@ -452,7 +454,7 @@ def build_listing(info: dict, det: dict) -> dict:
     }
 
 
-# ------------------------------------------------------------------ تشخیص تکراری
+# ------------------------------------------------------------------ Duplicate detection
 
 def dhash(data: bytes) -> int | None:
     if Image is None or not data:
@@ -515,7 +517,7 @@ def same_house(x: dict, y: dict, sx: set, sy: set) -> bool:
 
 def cluster(listings: list[dict], same=same_house, key="area",
             tol=lambda v: max(2, 0.03 * v), pair_unknown=True) -> list[list[dict]]:
-    """آگهی‌های یک مورد را گروه می‌کند. جفت‌های کاندید: عکس مشترک، یا مقدار key نزدیک (در حد tol)."""
+    """Group listings using shared images or nearby key values within tolerance."""
     parent = list(range(len(listings)))
 
     def find(i):
@@ -529,10 +531,10 @@ def cluster(listings: list[dict], same=same_house, key="area",
     bands: dict = {}
     for i, l in enumerate(listings):
         for h in l["img_hashes"]:
-            for b in range(8):  # فاصله‌ی ≤۷ یعنی دست‌کم یک بایت عیناً یکی است
+            for b in range(8):  # At distance <= 7, at least one byte matches.
                 bands.setdefault((b, (h >> (8 * b)) & 0xFF), set()).add(i)
     for members in bands.values():
-        if len(members) < 40:  # بایت‌های خیلی رایج اطلاعاتی ندارند
+        if len(members) < 40:  # Common bytes are uninformative.
             m = sorted(members)
             cand.update((a, b) for k, a in enumerate(m) for b in m[k + 1:])
     by_key = sorted((l[key], i) for i, l in enumerate(listings) if l.get(key))
@@ -554,7 +556,7 @@ def cluster(listings: list[dict], same=same_house, key="area",
     return list(groups.values())
 
 
-# ------------------------------------------------------------------ قیمت
+# ------------------------------------------------------------------ Pricing
 
 def monthly_cost(l: dict, rate: float) -> int | None:
     if l["deposit"] is None and l["rent"] is None:
@@ -589,7 +591,7 @@ def passes_filters(l: dict, cfg: dict) -> bool:
     return all(f.get(k) is None or v is None or ok(v, f[k]) for k, v, ok in checks)
 
 
-# ------------------------------------------------------------------ پایگاه داده
+# ------------------------------------------------------------------ Database
 
 def open_db(path: str) -> sqlite3.Connection:
     db = sqlite3.connect(path)
@@ -603,7 +605,7 @@ def open_db(path: str) -> sqlite3.Connection:
     return db
 
 
-# ------------------------------------------------------------------ گزارش HTML
+# ------------------------------------------------------------------ HTML report
 
 CSS = """
 :root{--paper:#F3F5F4;--ink:#1D2B33;--muted:#5E6F78;--line:#D5DDDF;--brand:#2E5E6E;--new:#B4532A;--card:#fff}
@@ -627,13 +629,132 @@ summary{cursor:pointer}h3{margin:36px 0 12px;font-size:1rem;color:var(--muted)}
 .cost span{display:block}.cost b.meh{color:var(--muted)}
 nav{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0 0 8px}nav a{color:var(--brand)}
 h2.sec{font-size:1.3rem;margin:40px 0 2px}section:first-of-type h2.sec{margin-top:8px}
+.house[hidden]{display:none}
+.filters{padding:14px;background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:16px;font-size:.85rem}
+.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.toolbar input[type=search]{flex:1;min-width:150px}
+.toolbar output{color:var(--brand);font-weight:bold}
+.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px 12px;margin-top:12px}
+.fields label{min-width:0;color:var(--muted)}
+.filters select,.filters button,.filters input[type=search]{background:var(--paper);color:var(--ink);font:inherit;
+border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+.filters select{width:100%;display:block}
+.filters button{color:var(--brand);cursor:pointer}
 @media (max-width:600px){.house{grid-template-columns:80px 1fr}.house img{width:80px;height:64px}
 .cost{grid-column:1/-1;text-align:right}}
 """
 
 
+FILTER_SCRIPT = """
+<script>
+for (const section of document.querySelectorAll('section')) {
+  const cards = [...section.querySelectorAll('article[data-fields]')];
+  if (!cards.length) continue;
+  const rows = cards.map(card => JSON.parse(card.dataset.fields));
+  const headings = [...section.querySelectorAll('h3')];
+  const panel = document.createElement('div');
+  panel.className = 'filters';
+  panel.innerHTML = `
+    <div class="toolbar">
+      <label><input type="checkbox"> فقط جدید</label>
+      <input type="search" placeholder="جست‌وجوی عنوان یا محله" aria-label="جست‌وجوی عنوان یا محله">
+      <button type="button">حذف فیلترها</button>
+      <output aria-live="polite"></output>
+    </div>
+    <div class="fields"></div>`;
+  const [fresh, search] = panel.querySelectorAll('input');
+  const controls = [];
+  const number = new Intl.NumberFormat('fa-IR');
+
+  function addSelect(key, label, mode = 'equal') {
+    const values = [...new Set(rows.map(row => row[key]).filter(v => v != null && v !== ''))];
+    if (!values.length) return;
+    values.sort((a,b) => String(a).localeCompare(String(b), 'fa', {numeric:true}));
+    if (typeof values[0] === 'number') values.sort((a,b) => a-b);
+    const field = document.createElement('label');
+    field.textContent = label;
+    const select = document.createElement('select');
+    select.add(new Option('همه', ''));
+    for (const value of values) {
+      const title = typeof value === 'number' ? number.format(value)
+                  : typeof value === 'boolean' ? (value ? 'بله' : 'خیر') : value;
+      select.add(new Option(title, String(value)));
+    }
+    field.append(select);
+    panel.querySelector('.fields').append(field);
+    controls.push({key, select, mode});
+  }
+
+  for (const [key, label] of Object.entries({
+    district:'محله', rooms:'اتاق خواب', floor:'طبقه', convertible:'قابل تبدیل',
+    agency:'آگهی کسب‌وکار', model:'مدل', color:'رنگ', body:'بدنه', mech_issues:'ایراد فنی',
+    gpu:'کارت گرافیک', cpu:'پردازنده', ram:'رم (گیگابایت)', condition:'وضعیت'
+  })) addSelect(key, label);
+  for (const [key, label] of Object.entries({
+    area:'متراژ', year:'سال ساخت', deposit:'ودیعه (تومان)', rent:'اجاره (تومان)',
+    cost:'هزینه معادل (تومان)', price:'قیمت (تومان)', km:'کارکرد (کیلومتر)', perf:'امتیاز قدرت'
+  })) {
+    addSelect(key, 'حداقل ' + label, 'min');
+    addSelect(key, 'حداکثر ' + label, 'max');
+  }
+
+  function update() {
+    const query = search.value.trim().toLowerCase();
+    const active = controls.filter(c => c.select.value !== '');
+    let count = 0;
+    rows.forEach((row, i) => {
+      const matches = (!fresh.checked || row.isNew)
+        && (!query || (row.title + ' ' + row.district).toLowerCase().includes(query))
+        && active.every(({key, select, mode}) => {
+          const value = row[key];
+          if (value == null) return false;
+          if (mode === 'min') return value >= Number(select.value);
+          if (mode === 'max') return value <= Number(select.value);
+          return String(value) === select.value;
+        });
+      cards[i].hidden = !matches;
+      if (matches) count++;
+    });
+    for (const heading of headings) {
+      let next = heading.nextElementSibling;
+      while (next && next.matches('article[hidden]')) next = next.nextElementSibling;
+      heading.hidden = !next || !next.matches('article');
+    }
+    panel.querySelector('output').textContent = count
+      ? number.format(count) + ' از ' + number.format(rows.length) + ' مورد'
+      : 'موردی پیدا نشد';
+  }
+  panel.addEventListener('input', update);
+  panel.querySelector('button').onclick = () => {
+    fresh.checked = false;
+    search.value = '';
+    controls.forEach(c => c.select.value = '');
+    update();
+  };
+  section.querySelector('.sub').after(panel);
+  update();
+}
+</script>
+"""
+
+
+def card_fields(best: dict, is_new: bool) -> str:
+    """Expose only report fields. Missing values stay distinct from zero."""
+    fields = ("title", "district", "agency")
+    kind = best.get("kind", "rent")
+    if kind == "rent":
+        fields += ("area", "rooms", "floor", "year", "deposit", "rent", "cost", "convertible")
+    elif kind == "car":
+        fields += ("price", "model", "year", "km", "color", "body", "mech_issues")
+    else:
+        fields += ("price", "gpu", "cpu", "ram", "condition", "perf")
+    data = {key: best.get(key) for key in fields}
+    data["isNew"] = is_new
+    return html.escape(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
 def render_rent(groups: list[tuple[dict, list[dict], bool, bool]], cfg: dict, stats: dict) -> tuple[str, str]:
-    """کارت‌های بخش اجاره و خط توضیح زیر عنوانش."""
+    """Render rental cards and the section summary."""
     def card(best, group, suspicious, is_new):
         tags = []
         if is_new:
@@ -657,7 +778,7 @@ def render_rent(groups: list[tuple[dict, list[dict], bool, bool]], cfg: dict, st
             more = f"<details><summary>{fa_digits(len(others))} آگهی دیگر از همین خانه</summary><ul>{items}</ul></details>"
         img = f'<img src="{html.escape(best["images"][0])}" alt="" loading="lazy" onerror="this.style.visibility=`hidden`">' if best["images"] else "<img alt=''>"
         cost = "نامشخص" if suspicious else money(best["cost"])
-        return (f'<article class="house">{img}<div><h2><a href="{best["url"]}" target="_blank" rel="noopener">'
+        return (f'<article class="house" data-fields="{card_fields(best, is_new)}">{img}<div><h2><a href="{best["url"]}" target="_blank" rel="noopener">'
                 f'{html.escape(best["title"])}</a></h2><p class="facts">{html.escape("، ".join(f for f in facts if f))}</p>'
                 f'<p class="facts">ودیعه {money(best["deposit"])} | اجاره {money(best["rent"])}</p>{"".join(tags)}</div>'
                 f'<div class="cost"><b>{cost}</b><span>هزینه‌ی ماهانه‌ی معادل</span></div>{more}</article>')
@@ -681,7 +802,7 @@ NOTHING_FOUND = ("<p>آگهی‌ای با این فیلترها پیدا نشد.
 
 
 def render_page(sections: list[tuple[str, str, str]], cfg: dict) -> str:
-    """sections: (نام جست‌وجو، کارت‌ها، خط توضیح)؛ هر جست‌وجوی فعال یک بخش."""
+    """Render one section per search with its name, cards and summary."""
     now = fa_digits(datetime.now(ZoneInfo(cfg["timezone"])).strftime("%H:%M"))
     nav = ("<nav>" + "".join(f'<a href="#s{i}">{html.escape(name)}</a>' for i, (name, _, _) in enumerate(sections))
            + "</nav>") if len(sections) > 1 else ""
@@ -690,24 +811,28 @@ def render_page(sections: list[tuple[str, str, str]], cfg: dict) -> str:
     return (f'<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>آگهی‌های دیوار</title>'
             f'<style>{CSS}</style></head><body><main><h1>آگهی‌های دیوار</h1>'
-            f'<p class="sub">به‌روزرسانی {now}</p>{nav}{body}</main></body></html>')
+            f'<p class="sub">به‌روزرسانی {now}</p>{nav}{body}</main>{FILTER_SCRIPT}</body></html>')
 
 
-# ------------------------------------------------------------------ تلگرام
+# ------------------------------------------------------------------ Telegram
+
+def alert_price(amount) -> str:
+    return "Negotiable" if amount is None else f"{amount:,} tomans"
+
 
 def alert_text(reason: str, best: dict, n: int) -> str:
     if best.get("kind", "rent") != "rent":
         import goods
         return goods.alert_text(reason, best, n)
-    extra = f"\n({fa_digits(n)} آگهی از همین خانه، ارزان‌ترین:)" if n > 1 else ""
-    year = f"\nسال ساخت: {fa_digits(best['year'])}" if best.get("year") else ""
+    extra = f"\nCheapest of {n} listings for this home" if n > 1 else ""
+    year = f"\nYear built: {best['year']}" if best.get("year") else ""
     return (f"<b>{reason}</b>{extra}\n{html.escape(best['title'])}\n{html.escape(best['district'])}"
-            f"\nودیعه {money(best['deposit'])} | اجاره {money(best['rent'])}"
-            f"\nهزینه‌ی معادل ماهانه: {money(best['cost'])}{year}\n{best['url']}")
+            f"\nDeposit: {alert_price(best['deposit'])} | Rent: {alert_price(best['rent'])}"
+            f"\nEquivalent monthly cost: {alert_price(best['cost'])}{year}\n{best['url']}")
 
 
 def to_jpeg(data: bytes | None) -> bytes | None:
-    """عکس‌های دیوار webp هستند؛ تلگرام JPEG را بی‌دردسر به‌عنوان عکس نشان می‌دهد."""
+    """Convert Divar WebP images to JPEG for Telegram."""
     if not data or Image is None:
         return data
     try:
@@ -720,11 +845,38 @@ def to_jpeg(data: bytes | None) -> bytes | None:
         return None
 
 
+def chat_ids(value) -> list[str]:
+    """Accept JSON lists, legacy single IDs and comma-separated environment values."""
+    if isinstance(value, str):
+        value = json.loads(value) if value.strip().startswith("[") else value.split(",")
+    if not isinstance(value, list):
+        value = [value]
+    ids = []
+    for item in value:
+        if item is None or item == "":
+            continue
+        if type(item) not in (int, str):
+            raise ValueError("Telegram chat IDs must be strings or integers")
+        chat = str(item).strip()
+        if chat and chat not in ids:
+            ids.append(chat)
+    return ids
+
+
 def telegram(cfg: dict, text: str, photos: list[bytes] = ()) -> bool:
-    """پیام را می‌فرستد؛ اگر عکس باشد به‌صورت آلبوم و متن به‌عنوان توضیح عکس اول. True یعنی رسید."""
+    """Attempt every recipient and report success only if all deliveries succeed."""
     tg = cfg.get("telegram") or {}
-    if not tg.get("bot_token") or not tg.get("chat_id"):
+    recipients = chat_ids(tg.get("chat_id"))
+    if not tg.get("bot_token") or not recipients:
         return False
+    success = True
+    for chat in recipients:
+        if not _send_telegram(tg["bot_token"], chat, text, photos):
+            success = False
+    return success
+
+
+def _send_telegram(token, chat, text, photos):
     if len(photos) > 1:
         media = [{"type": "photo", "media": f"attach://p{i}"} for i in range(len(photos))]
         media[0].update(caption=text, parse_mode="HTML")
@@ -735,37 +887,36 @@ def telegram(cfg: dict, text: str, photos: list[bytes] = ()) -> bool:
     else:
         method, data, files = "sendMessage", {"text": text, "parse_mode": "HTML", "disable_web_page_preview": "true"}, None
     try:
-        for _ in range(2):
-            r = requests.post(f"https://api.telegram.org/bot{tg['bot_token']}/{method}", timeout=60,
-                              data={"chat_id": tg["chat_id"], **data}, files=files)
-            if r.status_code != 429:
+        for attempt in range(2):
+            r = requests.post(f"https://api.telegram.org/bot{token}/{method}", timeout=60,
+                              data={"chat_id": chat, **data}, files=files)
+            if r.ok:
+                return True
+            if r.status_code != 429 or attempt:
                 break
-            # محدودیت سرعت تلگرام: همان‌قدر که خودش می‌گوید صبر کن و یک بار دیگر بفرست
-            time.sleep(((r.json().get("parameters") or {}).get("retry_after") or 5) + 1)
-        if not r.ok:  # مثلاً توکن یا chat_id اشتباه
-            print(f"  ! تلگرام پیام را نپذیرفت: HTTP {r.status_code} {r.text[:200]}")
-            return bool(photos) and telegram(cfg, text)  # دست‌کم متن اعلان برسد
-        return True
-    except requests.RequestException as e:
-        # متن خطا آدرس درخواست را دارد؛ توکن نباید در لاگ بماند
-        print(f"  ! ارسال تلگرام ناموفق بود: {str(e).replace(tg['bot_token'], '***')}")
-        return bool(photos) and telegram(cfg, text)
+            delay = (r.json().get("parameters") or {}).get("retry_after") or 5
+            time.sleep(float(delay) + 1)
+        print(f"  ! Telegram rejected delivery to {chat}: HTTP {r.status_code}")
+    except (requests.RequestException, ValueError, TypeError) as e:
+        # Request exceptions may include the bot token in the URL.
+        print(f"  ! Telegram delivery to {chat} failed: {str(e).replace(token, '***')}")
+    return bool(photos) and _send_telegram(token, chat, text, ())
 
 
 def send_alert(cfg: dict, dv: Divar, reason: str, best: dict, n: int) -> bool:
     tg = cfg["telegram"]
     if not tg.get("bot_token") or not tg.get("chat_id"):
         return False
-    # آگهی‌هایی که قبل از اضافه شدن photos ذخیره شده‌اند فقط عکس کوچک دارند
+    # Older cached listings only have thumbnails.
     urls = (best.get("photos") or best["images"])[:min(int(tg.get("max_photos") or 0), 10)]
     photos = [p for p in (to_jpeg(dv.image(u)) for u in urls) if p]
     return telegram(cfg, alert_text(reason, best, n), photos)
 
 
-# ------------------------------------------------------------------ اجرای اصلی
+# ------------------------------------------------------------------ Main workflow
 
 def search_cfg(cfg: dict, search: dict) -> dict:
-    """تنظیمات مؤثر یک جست‌وجو: تنظیمات کلی ← پیش‌فرض نوعش ← خود جست‌وجو."""
+    """Apply global settings, category defaults and search overrides in order."""
     sc = json.loads(json.dumps({k: v for k, v in cfg.items() if k != "searches"}))
     sc.update(json.loads(json.dumps(KIND_DEFAULTS[search["kind"]])))
     for k, v in search.items():
@@ -784,17 +935,17 @@ def builder(kind: str):
 
 
 def crawl(dv: Divar, db, search: dict, sc: dict, now: float, run_id: int, seen: dict):
-    """آگهی‌های یک جست‌وجو را می‌خواند و در posts ذخیره می‌کند؛ seen: توکن → نام جست‌وجو."""
+    """Store listings in posts and map seen tokens to search names."""
     build, refresh = builder(search["kind"]), sc["detail_refresh_hours"] * 3600
     for url in search["urls"]:
         body, warns = url_to_body(url)
         for w in warns:
             print("  !", w)
-        print(f"جست‌وجو ({search['name']}): {url}")
+        print(f"Search ({search.get('log_name', search['name'])}): {url}")
         total, cap = dv.count(body), sc["max_pages"] * 24
         if total is not None:
-            note = f"؛ با max_pages={sc['max_pages']} حداکثر {fa_digits(f'{cap:,}')} تا خوانده می‌شود" if total > cap else ""
-            print(f"  حدود {fa_digits(f'{total:,}')} آگهی{note}")
+            note = f", fetching up to {cap:,} with max_pages={sc['max_pages']}" if total > cap else ""
+            print(f"  About {total:,} listings{note}")
         for row in iter_search(dv, body, sc["max_pages"]):
             info = row_info(row)
             if not info["token"]:
@@ -808,7 +959,7 @@ def crawl(dv: Divar, db, search: dict, sc: dict, now: float, run_id: int, seen: 
             try:
                 listing = build(info, parse_detail(dv.detail(info["token"])))
             except Exception as e:
-                print(f"  ! جزئیات {info['token']} گرفته نشد: {e}")
+                print(f"  ! Could not fetch details for {info['token']}: {e}")
                 continue
             prev = json.loads(old[0]) if old else None
             if prev and prev.get("images") == listing["images"]:
@@ -828,7 +979,7 @@ def crawl(dv: Divar, db, search: dict, sc: dict, now: float, run_id: int, seen: 
 
 
 def group_listings(kind: str, items: list[dict], sc: dict) -> tuple[list, str]:
-    """فیلتر، ارزش‌گذاری و یکی‌کردن تکراری‌ها → [(best, group, suspicious, is_new)] و خط توضیح بخش."""
+    """Filter, price and group listings. Return (best, group, suspicious, is_new) tuples and a summary."""
     if kind == "rent":
         for l in items:
             l["cost"] = monthly_cost(l, sc["conversion_rate_monthly"])
@@ -840,7 +991,7 @@ def group_listings(kind: str, items: list[dict], sc: dict) -> tuple[list, str]:
         return groups, ""
     import goods
     pool = [l for l in items if not goods.excluded(l, sc)]
-    method = goods.valuate(pool, kind, sc)  # مدل قیمت روی کل بازار، نه فقط بازه‌ی فیلترها
+    method = goods.valuate(pool, kind, sc)  # Fit prices before applying range filters.
     kept = [l for l in pool if goods.in_range(l, sc)]
     if kind == "car":
         clusters = cluster(kept, same=goods.same_car, key="km", tol=lambda v: 0, pair_unknown=False)
@@ -860,11 +1011,11 @@ def run(cfg: dict):
     db = open_db(cfg["db_path"])
     now = time.time()
     searches = [s for s in cfg["searches"] if s["enabled"]]
-    # پایه به‌ازای هر جست‌وجو ثبت می‌شود: اجرای اول یک جست‌وجوی تازه فقط پایه را ثبت می‌کند و پیام نمی‌دهد.
-    # پایه فقط وقتی ثبت می‌شود که اجرا تا آخر رفته باشد، تا اجرای نیمه‌کاره باعث سیل پیام نشود.
+    # The first completed run for each search sets a silent baseline.
+    # An interrupted run must not trigger a flood of alerts on the next run.
     baselined = {r[0] for r in db.execute("SELECT search FROM baselines")}
     if not baselined and db.execute("SELECT 1 FROM notified LIMIT 1").fetchone():
-        # دیتابیس نسخه‌ی قبل (فقط اجاره) که پایه‌اش را قبلاً ثبت کرده
+        # Older rental-only databases already have a baseline.
         baselined = {s["name"] for s in cfg["searches"] if s["kind"] == "rent"}
         db.executemany("INSERT OR IGNORE INTO baselines VALUES(?,?)", [(n, now) for n in baselined])
     run_id = db.execute("INSERT INTO runs(at) VALUES(?)", (now,)).lastrowid
@@ -873,12 +1024,14 @@ def run(cfg: dict):
     for s in searches:
         crawl(dv, db, s, search_cfg(cfg, s), now, run_id, seen)
 
+    # Report freshness is independent of Telegram notification history.
+    new_since = now - cfg["new_listing_hours"] * 3600
     by_search: dict = {}
     for token, data, first_seen in db.execute("SELECT token, data, first_seen FROM posts WHERE run=?", (run_id,)):
         if token in seen:
             l = json.loads(data)
             l.setdefault("kind", "rent")
-            l["is_new"] = first_seen >= now
+            l["is_new"] = first_seen > new_since
             by_search.setdefault(seen[token], []).append(l)
 
     sections, alerts = [], []
@@ -892,7 +1045,7 @@ def run(cfg: dict):
             tokens = [l["token"] for l in g]
             marks = ",".join("?" * len(tokens))
             prev = db.execute(f"SELECT MIN(best_cost) FROM notified WHERE token IN ({marks})", tokens).fetchone()[0]
-            reason = NEW_REASON[s["kind"]] if prev is None else ("قیمت بهتر" if best["cost"] < prev * 0.99 else None)
+            reason = NEW_REASON[s["kind"]] if prev is None else ("Price drop" if best["cost"] < prev * 0.99 else None)
             if reason:
                 found.append((reason, best, len(g)))
                 db.executemany("INSERT OR REPLACE INTO notified VALUES(?,?,?)", [(t, best["cost"], now) for t in tokens])
@@ -900,7 +1053,7 @@ def run(cfg: dict):
             alerts += found
         else:
             db.execute("INSERT OR IGNORE INTO baselines VALUES(?,?)", (s["name"], now))
-            print(f"اجرای اول «{s['name']}» بود؛ برای جلوگیری از سیل پیام، اعلان تلگرامش از اجرای بعدی فرستاده می‌شود.")
+            print(f"First run for '{s.get('log_name', s['name'])}'. Telegram alerts will start on the next run.")
         stats = {"groups": len(groups), "posts": sum(len(g[1]) for g in groups)}
         if s["kind"] == "rent":
             cards, sub = render_rent(groups, sc, stats)
@@ -909,22 +1062,22 @@ def run(cfg: dict):
             cards = goods.render_section(groups, s["kind"]) or NOTHING_FOUND
             sub = f"{fa_digits(stats['groups'])} مورد از {fa_digits(stats['posts'])} آگهی، باارزش‌ترین اول. {method}"
         sections.append((s["name"], cards, sub))
-        print(f"{s['name']}: {len(items)} آگهی → {len(groups)} مورد، {len(found)} مورد جدید یا ارزان‌تر.")
+        print(f"{s.get('log_name', s['name'])}: {len(items)} listings, {len(groups)} groups, {len(found)} new or cheaper.")
     db.commit()
 
     Path(cfg["report_path"]).write_text(render_page(sections, cfg), encoding="utf-8")
-    print(f"گزارش: {Path(cfg['report_path']).resolve()}")
+    print(f"Report: {Path(cfg['report_path']).resolve()}")
     for reason, best, n in alerts:
         send_alert(cfg, dv, reason, best, n)
-    print(f"{len(alerts)} اعلان.")
+    print(f"Alerts queued: {len(alerts)}")
 
 
-NEW_REASON = {"rent": "خانه‌ی جدید", "car": "خودروی جدید", "pc": "کیس جدید"}
+NEW_REASON = {"rent": "New rental", "car": "New car", "pc": "New PC"}
 
 
 def load_config(path: str) -> dict:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    # config.local.json (در git نیست) برای توکن و تنظیمات شخصی، روی config.json اعمال می‌شود
+    # Untracked local settings override the shared configuration.
     local = Path(path).with_name(Path(path).stem + ".local.json")
     for p in (Path(path), local):
         if not p.exists() and p == local:
@@ -934,30 +1087,33 @@ def load_config(path: str) -> dict:
                 cfg[k].update(v)
             else:
                 cfg[k] = v
-    # روی GitHub Actions توکن از Secrets می‌آید
+    # GitHub Actions provides credentials via secrets.
     for key, env in (("bot_token", "TELEGRAM_BOT_TOKEN"), ("chat_id", "TELEGRAM_CHAT_ID")):
         if os.environ.get(env):
             cfg["telegram"][key] = os.environ[env]
-    # search_urls (قالب قدیمی) یعنی یک جست‌وجوی اجاره
+    cfg["telegram"]["chat_id"] = chat_ids(cfg["telegram"].get("chat_id"))
+    # Legacy search_urls represents a single rental search.
     raw = cfg["searches"] or ([{"kind": "rent", "urls": cfg["search_urls"]}] if cfg["search_urls"] else [])
     searches = []
     for s in raw:
         s = dict(s)
         s.setdefault("kind", "rent")
         if s["kind"] not in KINDS:
-            sys.exit(f"نوع جست‌وجوی «{s['kind']}» شناخته نشد؛ یکی از {', '.join(KINDS)} بگذار.")
-        s.setdefault("name", KIND_NAMES[s["kind"]])
+            sys.exit(f"Unknown search type '{s['kind']}'. Choose from {', '.join(KINDS)}.")
+        # Keep the original report name as the persistent notification baseline key.
+        s["log_name"] = s.get("name", KIND_NAMES[s["kind"]])
+        s.setdefault("name", HTML_KIND_NAMES[s["kind"]])
         s.setdefault("enabled", True)
         url = s.pop("url", None)
         s["urls"] = s.get("urls") or ([url] if url else [])
         if not s["urls"]:
-            sys.exit(f"جست‌وجوی «{s['name']}» آدرس (url) ندارد.")
+            sys.exit(f"Search '{s.get('log_name', s['name'])}' has no URL.")
         searches.append(s)
     names = [s["name"] for s in searches]
     if len(set(names)) != len(names):
-        sys.exit("نام جست‌وجوها (name) باید متفاوت باشد.")
+        sys.exit("Search names must be unique.")
     if not any(s["enabled"] for s in searches):
-        sys.exit("در config.json هیچ جست‌وجوی فعالی نیست؛ دست‌کم یکی از searches را enabled: true کن.")
+        sys.exit("No active searches in config.json. Enable at least one search.")
     cfg["searches"] = searches
     return cfg
 
@@ -968,35 +1124,35 @@ def _minutes(hhmm) -> int:
 
 
 def should_run(cfg: dict) -> tuple[bool, str]:
-    """اجرای زمان‌بندی‌شده: بیرون از ساعت سکوت و دست‌کم interval_minutes بعد از اجرای قبلی."""
+    """Check quiet hours and the minimum interval between scheduled runs."""
     sch = cfg["schedule"]
     now = datetime.now(ZoneInfo(cfg["timezone"]))
     quiet = sch.get("quiet_hours")
     if quiet:
         start, end, m = _minutes(quiet[0]), _minutes(quiet[1]), now.hour * 60 + now.minute
         if (start <= m < end) if start <= end else (m >= start or m < end):
-            return False, f"ساعت سکوت است ({quiet[0]} تا {quiet[1]})"
+            return False, f"quiet hours ({quiet[0]} to {quiet[1]})"
     db_path = Path(cfg["db_path"])
     if db_path.exists():
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             last = db.execute("SELECT MAX(at) FROM runs").fetchone()[0]
         if last:
-            # زمان‌بندی گیت‌هاب چند دقیقه جابه‌جا می‌شود؛ کمی زودتر هم قبول است
+            # Allow for slight variations in GitHub Actions start times.
             interval = sch["interval_minutes"]
             ago = (time.time() - last) / 60
             if ago < interval - min(5, interval / 4):
-                return False, f"اجرای قبلی {fa_digits(int(ago))} دقیقه پیش بود (فاصله: {fa_digits(interval)} دقیقه)"
+                return False, f"last run was {int(ago)} minutes ago (interval: {interval} minutes)"
     return True, ""
 
 
 def send_test(cfg: dict, name: str | None = None):
-    """یک آگهی واقعی از یک جست‌وجوی فعال را با قالب اعلان‌ها به تلگرام می‌فرستد؛ به دیتابیس دست نمی‌زند."""
+    """Send a real listing as a test alert without touching the database."""
     tg = cfg["telegram"]
     if not tg.get("bot_token") or not tg.get("chat_id"):
-        sys.exit("توکن یا chat_id تلگرام تنظیم نشده است.")
-    active = [s for s in cfg["searches"] if s["enabled"] and (name is None or s["name"] == name)]
+        sys.exit("Set a Telegram bot token and at least one chat ID.")
+    active = [s for s in cfg["searches"] if s["enabled"] and (name is None or name in (s["name"], s.get("log_name")))]
     if not active:
-        sys.exit(f"جست‌وجوی فعالی با نام «{name}» نیست.")
+        sys.exit(f"No active search named '{name}'.")
     s = active[0]
     sc, build = search_cfg(cfg, s), builder(s["kind"])
     dv = Divar(cfg["request_interval_seconds"])
@@ -1015,21 +1171,21 @@ def send_test(cfg: dict, name: str | None = None):
             if l["price"] and not goods.excluded(l, sc):
                 break
     else:
-        sys.exit("آگهی‌ای برای پیام تست پیدا نشد.")
-    if not send_alert(cfg, dv, "پیام تست", l, 1):
-        sys.exit("پیام تست فرستاده نشد.")
-    print(f"پیام تست فرستاده شد: {l['url']}")
+        sys.exit("No listing found for the test alert.")
+    if not send_alert(cfg, dv, "Test alert", l, 1):
+        sys.exit("Test alert failed for one or more chats.")
+    print(f"Test alert sent: {l['url']}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="کرال آگهی‌های دیوار با حذف تکراری‌ها و ارزش‌گذاری")
+    ap = argparse.ArgumentParser(description="Fetch, deduplicate and price Divar listings")
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--scheduled", action="store_true",
-                    help="فقط اگر طبق schedule در config وقتش باشد اجرا کن (برای cron و GitHub Actions)")
+                    help="Run only when due according to the configured schedule (cron or GitHub Actions)")
     ap.add_argument("--loop", nargs="?", type=float, const=0, default=None,
-                    help="مدام طبق schedule اجرا کن؛ عدد اختیاری interval_minutes را عوض می‌کند")
-    ap.add_argument("--test-telegram", action="store_true", help="فقط یک پیام نمونه به تلگرام بفرست")
-    ap.add_argument("--search", help="با --test-telegram: نام جست‌وجو (پیش‌فرض: اولین جست‌وجوی فعال)")
+                    help="Run on schedule repeatedly. Optionally override interval_minutes")
+    ap.add_argument("--test-telegram", action="store_true", help="Send a sample alert to all configured Telegram chats")
+    ap.add_argument("--search", help="Search name for --test-telegram (default: first active search)")
     args = ap.parse_args()
     cfg = load_config(args.config)
     if args.test_telegram:
@@ -1037,7 +1193,7 @@ def main():
     if args.loop is None:
         ok, why = should_run(cfg) if args.scheduled else (True, "")
         if not ok:
-            print(f"اجرا نشد: {why}")
+            print(f"Skipped: {why}")
             return
         return run(cfg)
     if args.loop:
@@ -1047,7 +1203,7 @@ def main():
             try:
                 run(cfg)
             except Exception as e:
-                print(f"خطا: {e}")
+                print(f"Error: {e}")
         time.sleep(60)
 
 

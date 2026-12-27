@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 from statistics import median
 
-from divar_rent import (WEB, _amount_attr, _attr, en_digits, fa_digits, jaccard, money, norm_text, parse_amount,
+from divar_rent import (WEB, _amount_attr, _attr, alert_price, card_fields, en_digits, fa_digits, jaccard, money, norm_text, parse_amount,
                         shared_images)
 
 # ------------------------------------------------------------------ کمک‌ها
@@ -405,7 +405,7 @@ def card(best: dict, group: list[dict], suspicious: bool, is_new: bool) -> str:
                  f'<span>برآورد بازار {money(best["expected"])}</span>')
     else:
         right = f'<b>{money(best["price"])}</b><span>بدون برآورد بازار</span>'
-    return (f'<article class="house">{img}<div><h2><a href="{best["url"]}" target="_blank" rel="noopener">'
+    return (f'<article class="house" data-fields="{card_fields(best, is_new)}">{img}<div><h2><a href="{best["url"]}" target="_blank" rel="noopener">'
             f'{html.escape(best["title"])}</a></h2>'
             + "".join(f'<p class="facts">{x}</p>' for x in lines)
             + f'<p class="facts">{html.escape(best["district"])}</p>{"".join(tags)}</div>'
@@ -427,12 +427,20 @@ def render_section(groups: list, kind: str) -> str:
 
 
 def alert_text(reason: str, best: dict, n: int) -> str:
-    extra = f"\n({fa_digits(n)} آگهی از همین مورد، ارزان‌ترین:)" if n > 1 else ""
+    extra = f"\nCheapest of {n} listings for this item" if n > 1 else ""
+    if best["kind"] == "car":
+        km = "Unknown mileage" if best["km"] is None else f"{best['km']:,} km"
+        details = [best["model"], best["year"], km, best["color"],
+                   f"Body: {best['body']}" if best["body"] else None,
+                   "Reported mechanical issues" if best["mech_issues"] else None]
+    else:
+        details = [best["gpu"], best["cpu"], f"{best['ram']} GB RAM" if best["ram"] else None,
+                   best["condition"], f"Performance score: {best['perf']}" if best.get("perf") is not None else None]
+    specs = html.escape(", ".join(str(x) for x in details if x))
     value = ""
-    if best.get("value_pct") is not None:
-        value = f"\nارزش: <b>{value_label(best)}</b> (برآورد بازار {money(best['expected'])})"
-    perf = ""
-    if best["kind"] == "pc" and best.get("perf") is not None:
-        perf = f"\nامتیاز قدرت: {fa_digits(best['perf'])}"
-    return (f"<b>{reason}</b>{extra}\n{html.escape(best['title'])}\n{html.escape('، '.join(facts(best)))}"
-            f"\n{html.escape(best['district'])}\nقیمت: {money(best['price'])}{perf}{value}\n{best['url']}")
+    v = best.get("value_pct")
+    if v is not None:
+        label = "At market price" if abs(v) < 0.005 else f"{abs(v):.0%} {'below' if v > 0 else 'above'} market"
+        value = f"\n<b>{label}</b> (estimated price: {alert_price(best['expected'])})"
+    return (f"<b>{reason}</b>{extra}\n{html.escape(best['title'])}\n{specs}"
+            f"\n{html.escape(best['district'])}\nPrice: {alert_price(best['price'])}{value}\n{best['url']}")
