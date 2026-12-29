@@ -54,6 +54,7 @@ CITY_SLUGS = {
 KINDS = ("rent", "car", "pc")
 KIND_NAMES = {"rent": "Rentals", "car": "Cars", "pc": "PCs"}
 HTML_KIND_NAMES = {"rent": "اجاره", "car": "خودرو", "pc": "کیس"}
+RENT_FEATURES = {"parking": "پارکینگ", "warehouse": "انباری", "elevator": "آسانسور"}
 # Search settings override these defaults, which override global settings.
 KIND_DEFAULTS = {
     "rent": {},
@@ -77,6 +78,7 @@ DEFAULT_CONFIG = {
     "filters": {
         "max_deposit": None, "max_rent": None, "max_monthly_cost": None,
         "min_area": None, "max_area": None, "min_rooms": None,
+        "require_parking": False, "require_warehouse": False, "require_elevator": False,
     },
     "exclude_terms": ["همخانه", "هم خانه", "خوابگاه"],
     "exclude_agencies": False,
@@ -290,7 +292,7 @@ def url_to_body(url: str) -> tuple[dict, list[str]]:
                 rng["maximum"] = int(hi)
             data[key] = {"number_range": rng}
         elif val == "true":
-            data[key] = {"boolean": {}}
+            data[key] = {"boolean": {"value": True}}
         else:
             data[key] = {"repeated_string": {"value": val.split(",")}}
 
@@ -352,10 +354,30 @@ def _walk(obj):
             yield from _walk(v)
 
 
+def rental_feature_states(items: list[dict]) -> dict:
+    """Extract confirmed, absent or unknown amenities from structured feature rows."""
+    states = {f"has_{key}": None for key in RENT_FEATURES}
+    for item in items:
+        title = norm_text(item.get("title", ""))
+        for key, label in RENT_FEATURES.items():
+            label = norm_text(label)
+            field = f"has_{key}"
+            if title in {f"{label} ندارد", f"بدون {label}", f"فاقد {label}"}:
+                states[field] = False
+            elif title in {label, f"{label} دارد", f"با {label}", f"دارای {label}"}:
+                value = item.get("value")
+                if value is False or norm_text(value) in {"ندارد", "خیر", "false", "no"}:
+                    states[field] = False
+                elif states[field] is not False:
+                    states[field] = True
+    return states
+
+
 def parse_detail(p: dict) -> dict:
     out = {"description": "", "attrs": {}, "conditions": {}, "features": [], "images": [], "photos": [],
            "district_id": None,
            "business_type": (p.get("webengage") or {}).get("business_type")}
+    feature_items = []
     for sec in p.get("sections", []):
         for w in sec.get("widgets", []):
             wt, d = w.get("widget_type"), w.get("data") or {}
@@ -370,7 +392,7 @@ def parse_detail(p: dict) -> dict:
             elif wt == "SCORE_ROW" and d.get("title"):  # Engine, chassis and body condition
                 out["conditions"][d["title"]] = d.get("descriptive_score") or ""
             elif wt == "GROUP_FEATURE_ROW":
-                out["features"] += [it.get("title") for it in d.get("items") or [] if it.get("title")]
+                feature_items.extend(it for it in d.get("items") or [] if it.get("title"))
             elif d.get("title") and d.get("value") is not None:
                 out["attrs"][norm_key(d["title"])] = d.get("value")
             if sec.get("section_name") == "IMAGE":
@@ -385,6 +407,8 @@ def parse_detail(p: dict) -> dict:
                     ids = (((form.get("data") or {}).get("districts") or {}).get("repeated_string") or {}).get("value")
                     if ids and not out["district_id"]:
                         out["district_id"] = ids[0]
+    out["features"] = [it["title"] for it in feature_items]
+    out.update(rental_feature_states(feature_items))
     if not out["description"]:  # Some descriptions are only in expandable sections.
         for d in _walk(p):
             if d.get("widget_type") == "DESCRIPTION_ROW" and (d.get("data") or {}).get("text"):
@@ -447,6 +471,7 @@ def build_listing(info: dict, det: dict) -> dict:
         "year": year if year and 1300 < year < 1500 else None,
         "floor": parse_floor(floor_raw) if floor_raw is not None else None,
         "features": det.get("features", []),
+        **{f"has_{key}": det.get(f"has_{key}") for key in RENT_FEATURES},
         "agency": bool(det.get("business_type")) and det.get("business_type") != "personal",
         "images": det.get("images", []) or ([info["thumb"]] if info.get("thumb") else []),
         "photos": det.get("photos", []),
@@ -581,6 +606,8 @@ def passes_filters(l: dict, cfg: dict) -> bool:
     if any(norm_text(t) in text for t in cfg.get("exclude_terms", [])):
         return False
     if cfg.get("exclude_agencies") and l["agency"]:
+        return False
+    if not has_required_rental_features(l, required_rental_features(cfg)):
         return False
     checks = [("max_deposit", l["deposit"], lambda v, lim: v <= lim),
               ("max_rent", l["rent"], lambda v, lim: v <= lim),
@@ -915,15 +942,39 @@ def send_alert(cfg: dict, dv: Divar, reason: str, best: dict, n: int) -> bool:
 
 # ------------------------------------------------------------------ Main workflow
 
+def url_rental_features(url: str) -> set[str]:
+    """Return required amenities encoded in a Divar rental search URL."""
+    params = parse_qs(urlsplit(url).query)
+    return {key for key in RENT_FEATURES if params.get(key, [""])[0] == "true"}
+
+
+def required_rental_features(cfg: dict, url: str | None = None) -> set[str]:
+    filters = cfg.get("filters") or {}
+    required = {key for key in RENT_FEATURES if filters.get(f"require_{key}") is True}
+    return required | (url_rental_features(url) if url else set())
+
+
+def has_required_rental_features(listing: dict, required: set[str]) -> bool:
+    # Unknown availability is not proof that the property has an amenity.
+    return all(listing.get(f"has_{key}") is True for key in required)
+
+
 def search_cfg(cfg: dict, search: dict) -> dict:
     """Apply global settings, category defaults and search overrides in order."""
     sc = json.loads(json.dumps({k: v for k, v in cfg.items() if k != "searches"}))
     sc.update(json.loads(json.dumps(KIND_DEFAULTS[search["kind"]])))
     for k, v in search.items():
         if k == "filters":
-            sc["filters"] = {**(sc.get("filters") or {}), **v}
+            sc["filters"] = {**(sc.get("filters") or {}), **(v or {})}
         else:
             sc[k] = v
+    if search["kind"] == "rent" and search.get("urls"):
+        # Amenities common to every URL also apply at the search/group level.
+        # Requirements unique to a URL are checked in crawl() before marking it seen.
+        common = set.intersection(*(url_rental_features(url) for url in search["urls"]))
+        sc["filters"] = sc.get("filters") or {}
+        for key in common:
+            sc["filters"][f"require_{key}"] = True
     return sc
 
 
@@ -938,6 +989,7 @@ def crawl(dv: Divar, db, search: dict, sc: dict, now: float, run_id: int, seen: 
     """Store listings in posts and map seen tokens to search names."""
     build, refresh = builder(search["kind"]), sc["detail_refresh_hours"] * 3600
     for url in search["urls"]:
+        required = required_rental_features(sc, url) if search["kind"] == "rent" else set()
         body, warns = url_to_body(url)
         for w in warns:
             print("  !", w)
@@ -950,18 +1002,20 @@ def crawl(dv: Divar, db, search: dict, sc: dict, now: float, run_id: int, seen: 
             info = row_info(row)
             if not info["token"]:
                 continue
-            seen[info["token"]] = search["name"]
             old = db.execute("SELECT data, sig, detail_at FROM posts WHERE token=?", (info["token"],)).fetchone()
+            prev = json.loads(old[0]) if old else None
             if (old and old[1] == info["sig"] and now - (old[2] or 0) < refresh
-                    and json.loads(old[0]).get("kind", "rent") == search["kind"]):
+                    and prev.get("kind", "rent") == search["kind"]
+                    and all(f"has_{key}" in prev for key in required)):
                 db.execute("UPDATE posts SET last_seen=?, run=? WHERE token=?", (now, run_id, info["token"]))
+                if has_required_rental_features(prev, required):
+                    seen[info["token"]] = search["name"]
                 continue
             try:
                 listing = build(info, parse_detail(dv.detail(info["token"])))
             except Exception as e:
                 print(f"  ! Could not fetch details for {info['token']}: {e}")
                 continue
-            prev = json.loads(old[0]) if old else None
             if prev and prev.get("images") == listing["images"]:
                 listing["img_hashes"] = prev.get("img_hashes", [])
             else:
@@ -974,6 +1028,8 @@ def crawl(dv: Divar, db, search: dict, sc: dict, now: float, run_id: int, seen: 
                           data=excluded.data, sig=excluded.sig, last_seen=excluded.last_seen,
                           detail_at=excluded.detail_at, run=excluded.run""",
                        (info["token"], json.dumps(listing, ensure_ascii=False), info["sig"], now, now, now, run_id))
+            if has_required_rental_features(listing, required):
+                seen[info["token"]] = search["name"]
             print(f"  + {listing['title'][:50]}")
         db.commit()
 
@@ -1156,25 +1212,28 @@ def send_test(cfg: dict, name: str | None = None):
     s = active[0]
     sc, build = search_cfg(cfg, s), builder(s["kind"])
     dv = Divar(cfg["request_interval_seconds"])
-    body, _ = url_to_body(s["urls"][0])
-    for row in iter_search(dv, body, 1):
-        info = row_info(row)
-        if not info["token"]:
-            continue
-        l = build(info, parse_detail(dv.detail(info["token"])))
-        if s["kind"] == "rent":
-            l["cost"] = monthly_cost(l, cfg["conversion_rate_monthly"])
-            if l["cost"] and l["cost"] >= cfg["min_plausible_monthly_cost"]:
-                break
-        else:
-            import goods
-            if l["price"] and not goods.excluded(l, sc):
-                break
-    else:
-        sys.exit("No listing found for the test alert.")
-    if not send_alert(cfg, dv, "Test alert", l, 1):
-        sys.exit("Test alert failed for one or more chats.")
-    print(f"Test alert sent: {l['url']}")
+    for url in s["urls"]:
+        body, _ = url_to_body(url)
+        required = required_rental_features(sc, url) if s["kind"] == "rent" else set()
+        for row in iter_search(dv, body, 1):
+            info = row_info(row)
+            if not info["token"]:
+                continue
+            l = build(info, parse_detail(dv.detail(info["token"])))
+            if s["kind"] == "rent":
+                l["cost"] = monthly_cost(l, sc["conversion_rate_monthly"])
+                if (not l["cost"] or l["cost"] < sc["min_plausible_monthly_cost"]
+                        or not passes_filters(l, sc) or not has_required_rental_features(l, required)):
+                    continue
+            else:
+                import goods
+                if not l["price"] or goods.excluded(l, sc) or not goods.in_range(l, sc):
+                    continue
+            if not send_alert(cfg, dv, "Test alert", l, 1):
+                sys.exit("Test alert failed for one or more chats.")
+            print(f"Test alert sent: {l['url']}")
+            return
+    sys.exit("No listing found for the test alert.")
 
 
 def main():
